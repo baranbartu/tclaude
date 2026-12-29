@@ -1,0 +1,393 @@
+#!/usr/bin/env bash
+# Open Claude Code sessions in tmux windows and remember them, so you never need the IDs again.
+#
+#   tclaude <tmux-session> <window-name> [session-id] [account-command] [folder]
+#       Open a window called <tmux-session>:<window-name> (e.g. work:api-review).
+#       - With a session ID: resume that session and remember it under this name.
+#       - Without one, if the name is already remembered: resume the remembered session.
+#       - Without one, if the name is new: start a new Claude session and remember it.
+#       The arguments after the window name can come in any order.
+#       account-command is the command that starts Claude, e.g. claude or an alias for a second
+#       account (default: claude, or whatever was remembered). Accepted commands come from
+#       $TCLAUDE_COMMANDS (default: "claude claude-work").
+#       folder is where a NEW session starts (default: the current folder). A resumed session
+#       always opens in its original folder, because `claude --resume` only finds it there.
+#
+#   tclaude list                 Show remembered sessions and whether they are running.
+#   tclaude start <name>         Open a remembered session (name like work:api-review, or just api-review).
+#   tclaude restore [tmux-sess]  Reopen every remembered session that isn't open (e.g. after a reboot).
+#   tclaude stop <name>          Quit Claude and close its window; it stays in the list.
+#   tclaude forget <name>        Remove a session from the list (the Claude transcript is kept).
+#   tclaude rename <name> <new>  Rename a session, and its tmux window if open ("new" keeps the
+#                                tmux session; "other:new" moves it to another tmux session).
+#   tclaude move <name> <folder> The project folder was renamed/moved: re-file the session's history
+#                                under the new folder so `claude --resume` finds it there.
+#
+# Nothing runs in the background. "Running" just means tmux has a window with that name and
+# something other than a plain shell is running in it. The list is a text file:
+#   ~/.config/tclaude/registry.tsv   (name, session id, account, folder, date added; tab-separated)
+
+set -euo pipefail
+
+REG=${TCLAUDE_REGISTRY:-$HOME/.config/tclaude/registry.tsv}
+COMMANDS=${TCLAUDE_COMMANDS:-claude claude-work}
+UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+USAGE="Usage:
+  tclaude <tmux-session> <window-name> [session-id] [account-command] [folder]
+  tclaude list
+  tclaude start <name>
+  tclaude restore [tmux-session]
+  tclaude stop <name>
+  tclaude forget <name>
+  tclaude move <name> <new-folder>
+  tclaude rename <name> <new-name>"
+
+mkdir -p "$(dirname "$REG")"
+touch "$REG"
+
+# ---------- registry helpers ----------
+
+reg_get() {  # reg_get <name>  -> prints "sid<TAB>cmd<TAB>dir<TAB>added" or nothing
+  awk -F'\t' -v n="$1" '$1 == n {print $2 "\t" $3 "\t" $4 "\t" $5; exit}' "$REG"
+}
+
+reg_put() {  # reg_put <name> <sid> <cmd> <dir>  (keeps the original date added)
+  local added tmp
+  added=$(awk -F'\t' -v n="$1" '$1 == n {print $5; exit}' "$REG")
+  added=${added:-$(date '+%Y-%m-%d')}
+  tmp=$(mktemp "$REG.XXXXXX")
+  awk -F'\t' -v n="$1" '$1 != n' "$REG" > "$tmp"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$added" >> "$tmp"
+  mv "$tmp" "$REG"
+}
+
+reg_del() {
+  local tmp
+  tmp=$(mktemp "$REG.XXXXXX")
+  awk -F'\t' -v n="$1" '$1 != n' "$REG" > "$tmp"
+  mv "$tmp" "$REG"
+}
+
+# Accept "work:api-review", or just "api-review" if only one remembered session has that window name.
+resolve_name() {
+  local n=$1 matches count
+  if awk -F'\t' -v n="$n" '$1 == n {f=1} END {exit !f}' "$REG"; then echo "$n"; return; fi
+  matches=$(awk -F'\t' -v n="$n" '{w=$1; sub(/^[^:]*:/, "", w); if (w == n) print $1}' "$REG")
+  count=$(printf '%s' "$matches" | grep -c . || true)
+  if [ "$count" = 1 ]; then echo "$matches"; return; fi
+  if [ "$count" -gt 1 ]; then
+    echo "'$n' matches more than one session; use the full name:" >&2
+    printf '  %s\n' $matches >&2
+  else
+    echo "No remembered session called '$n'. See: tclaude list" >&2
+  fi
+  return 1
+}
+
+# Claude files a session under <config dir>/projects/<folder path with every non-alphanumeric
+# as "-">. The config dir is ~/.claude, or $CLAUDE_CONFIG_DIR for other accounts (often
+# ~/.claude-something), so look in all of them.
+encode_dir() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
+
+transcript_for() {
+  ls -t "$HOME"/.claude*/projects/*/"$1".jsonl ${CLAUDE_CONFIG_DIR:+"$CLAUDE_CONFIG_DIR"/projects/*/"$1".jsonl} \
+    2>/dev/null | head -1 || true
+}
+
+# Prints "<window_id> <current command>" for the window with this exact name, or nothing.
+window_for() {
+  local tsession=${1%%:*}
+  tmux list-windows -a -F '#{session_name}	#{window_id}	#{pane_current_command}	#{window_name}' 2>/dev/null \
+    | awk -F'\t' -v s="$tsession" -v n="$1" '$1 == s && $4 == n {print $2 " " $3; exit}'
+}
+
+is_command() {
+  local c
+  for c in $COMMANDS; do [ "$1" = "$c" ] && return 0; done
+  return 1
+}
+
+is_shell() {
+  case "$1" in zsh|-zsh|bash|-bash|sh|fish|login) return 0 ;; *) return 1 ;; esac
+}
+
+# ---------- open a window ----------
+
+open_session() {  # open_session <tmux-session> <window-name> [args...]
+  local tsession=$1 window=$2; shift 2
+  local sid="" cmd="" dir="" arg name entry transcript session_dir run found wid wcmd
+
+  for arg in "$@"; do
+    if [[ $arg =~ $UUID_RE ]]; then
+      sid=$(printf '%s' "$arg" | tr 'A-F' 'a-f')
+    elif is_command "$arg"; then
+      cmd=$arg
+    elif [ -d "$arg" ]; then
+      dir=$(cd "$arg" && pwd)
+    else
+      echo "Don't know what '$arg' is: not a session ID, an account command ($COMMANDS), or an existing folder." >&2
+      echo "(Add more account commands with: export TCLAUDE_COMMANDS=\"claude claude-work ...\")" >&2
+      echo "$USAGE" >&2
+      return 1
+    fi
+  done
+
+  name="$tsession:$window"
+  entry=$(reg_get "$name")
+
+  # No ID given: use the remembered one for this name, if any.
+  if [ -z "$sid" ] && [ -n "$entry" ]; then
+    sid=$(printf '%s' "$entry" | cut -f1)
+    [ -n "$cmd" ] || cmd=$(printf '%s' "$entry" | cut -f2)
+    [ -n "$dir" ] || dir=$(printf '%s' "$entry" | cut -f3)
+  fi
+  cmd=${cmd:-claude}
+
+  if [ -z "$sid" ]; then
+    # Brand-new session: choose its ID now so it can be remembered before Claude starts.
+    sid=$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-F' 'a-f')
+    dir=${dir:-$PWD}
+    run="$cmd --session-id $sid"
+  else
+    transcript=$(transcript_for "$sid")
+    if [ -n "$transcript" ]; then
+      # Resume must run from the folder the transcript is filed under. Try the remembered
+      # folder first (it is updated by `tclaude move`), then the folder recorded in the transcript.
+      local filed cand remembered=""
+      filed=$(basename "$(dirname "$transcript")")
+      if [ -n "$entry" ] && [ "$(printf '%s' "$entry" | cut -f1)" = "$sid" ]; then
+        remembered=$(printf '%s' "$entry" | cut -f3)
+      fi
+      session_dir=""
+      for cand in "$remembered" "$(grep -m1 -o '"cwd":"[^"]*"' "$transcript" | cut -d'"' -f4)"; do
+        if [ -n "$cand" ] && [ "$(encode_dir "$cand")" = "$filed" ]; then session_dir=$cand; break; fi
+      done
+      if [ -z "$session_dir" ] || [ ! -d "$session_dir" ]; then
+        echo "This session belongs to a folder that no longer exists (${session_dir:-$filed})." >&2
+        echo "If the project moved, run: tclaude move $name <new-folder>" >&2
+        return 1
+      fi
+      if [ -n "$dir" ] && [ "$dir" != "$session_dir" ]; then
+        echo "Note: resuming in the session's own folder ($session_dir), not $dir."
+      fi
+      dir=$session_dir
+      run="$cmd --resume $sid"
+    elif [ -n "$entry" ] && [ "$(printf '%s' "$entry" | cut -f1)" = "$sid" ]; then
+      # Remembered, but nothing was ever typed in it, so Claude never saved it. Start it fresh
+      # with the same ID.
+      dir=${dir:-$PWD}
+      run="$cmd --session-id $sid"
+    else
+      echo "No Claude session found with ID $sid" >&2
+      return 1
+    fi
+  fi
+
+  reg_put "$name" "$sid" "$cmd" "$dir"
+
+  found=$(window_for "$name")
+  if [ -n "$found" ]; then
+    wid=${found%% *}
+    wcmd=${found#* }
+    if is_shell "$wcmd"; then
+      tmux send-keys -t "$wid" "$run" Enter
+      echo "Window '$name' was open with Claude stopped; started it again: $run"
+    else
+      tmux select-window -t "$wid"
+      echo "'$name' is already running; selected its window."
+    fi
+    return 0
+  fi
+
+  # Windows are targeted by tmux's own ID (@N), because the ":" in the name would confuse
+  # tmux's session:window target syntax.
+  # Start Claude as the window's own command instead of typing it into a fresh shell: typed
+  # keys can be swallowed by startup prompts (e.g. oh-my-zsh's "update? [Y/n]" ate the "c").
+  # An interactive shell (-i) loads your shell rc file so account aliases work, and `exec` into a
+  # normal shell afterwards keeps the window open when Claude exits. DISABLE_AUTO_UPDATE stops
+  # oh-my-zsh asking about updates in these windows.
+  local shell=${SHELL:-/bin/zsh} launch
+  launch="$shell -ic '$run; exec $shell'"
+  if tmux has-session -t "=$tsession" 2>/dev/null; then
+    wid=$(tmux new-window -d -P -F '#{window_id}' -t "=$tsession:" -n "$name" -c "$dir" \
+      -e DISABLE_AUTO_UPDATE=true "$launch")
+  else
+    wid=$(tmux new-session -d -P -F '#{window_id}' -s "$tsession" -n "$name" -c "$dir" \
+      -e DISABLE_AUTO_UPDATE=true "$launch")
+  fi
+  # Keep the name fixed: stop tmux and the shell/Claude from renaming the window.
+  tmux set-option -w -t "$wid" automatic-rename off
+  tmux set-option -w -t "$wid" allow-rename off
+
+  echo "Started '$name' ($dir): $run"
+  echo "Attach with: tmux attach -t $tsession"
+}
+
+# ---------- subcommands ----------
+
+cmd_list() {
+  if [ ! -s "$REG" ]; then
+    echo "No sessions remembered yet. Open one with: tclaude <tmux-session> <window-name> ..."
+    return
+  fi
+  {
+    printf 'NAME\tSTATE\tACCOUNT\tLAST USED\tSESSION ID\tFOLDER\n'
+    while IFS=$'\t' read -r name sid cmd dir added; do
+      [ -n "$name" ] || continue
+      found=$(window_for "$name")
+      if [ -z "$found" ]; then
+        state="closed"
+      elif is_shell "${found#* }"; then
+        state="open, idle"
+      else
+        state="running"
+      fi
+      transcript=$(transcript_for "$sid")
+      if [ -n "$transcript" ]; then
+        last=$(date -r "$transcript" '+%Y-%m-%d %H:%M')
+      else
+        last="(never used)"
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$state" "$cmd" "$last" "$sid" "${dir/#$HOME/~}"
+    done < <(sort "$REG")
+  } | column -t -s $'\t'
+}
+
+cmd_start() {
+  [ $# -ge 1 ] || { echo "Usage: tclaude start <name>" >&2; return 1; }
+  local name
+  name=$(resolve_name "$1") || return 1
+  open_session "${name%%:*}" "${name#*:}"
+}
+
+cmd_restore() {
+  local filter=${1:-} name opened=0
+  while IFS=$'\t' read -r name _; do
+    [ -n "$name" ] || continue
+    if [ -n "$filter" ] && [ "${name%%:*}" != "$filter" ]; then continue; fi
+    if [ -z "$(window_for "$name")" ]; then
+      open_session "${name%%:*}" "${name#*:}" || true
+      opened=1
+    fi
+  done < <(sort "$REG")
+  [ "$opened" = 1 ] || echo "Everything remembered${filter:+ in '$filter'} is already open."
+}
+
+cmd_forget() {
+  [ $# -ge 1 ] || { echo "Usage: tclaude forget <name>" >&2; return 1; }
+  local name
+  name=$(resolve_name "$1") || return 1
+  reg_del "$name"
+  echo "Forgot '$name'. Its Claude transcript is untouched, and an open window stays open."
+}
+
+# Close a session's tmux window (quitting Claude in it). It stays in the list for `tclaude start`.
+cmd_stop() {
+  [ $# -ge 1 ] || { echo "Usage: tclaude stop <name>" >&2; return 1; }
+  local name found wid i
+  name=$(resolve_name "$1") || return 1
+  found=$(window_for "$name")
+  if [ -z "$found" ]; then
+    echo "'$name' isn't open; nothing to stop."
+    return 0
+  fi
+  wid=${found%% *}
+  if ! is_shell "${found#* }"; then
+    # Ask Claude to quit the normal way first (Ctrl-C twice); Claude saves the conversation as
+    # it goes, so this loses at most a reply that was still being written.
+    # (The window may close by itself as soon as Claude exits, so ignore "no such window".)
+    tmux send-keys -t "$wid" C-c 2>/dev/null || true
+    sleep 0.3
+    tmux send-keys -t "$wid" C-c 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      found=$(window_for "$name")
+      [ -n "$found" ] && ! is_shell "${found#* }" || break
+      sleep 0.3
+    done
+  fi
+  tmux kill-window -t "$wid" 2>/dev/null || true
+  echo "Stopped '$name'. It's still in the list; bring it back with: tclaude start ${name#*:}"
+}
+
+# Rename a remembered session (and its tmux window, if it's open).
+cmd_rename() {
+  [ $# -ge 2 ] || { echo "Usage: tclaude rename <name> <new-name>" >&2; return 1; }
+  local name newname entry found
+  name=$(resolve_name "$1") || return 1
+  newname=$2
+  case "$newname" in *:*) ;; *) newname="${name%%:*}:$newname" ;; esac   # "new" -> "<same tmux session>:new"
+  if [ -n "$(reg_get "$newname")" ]; then
+    echo "'$newname' is already taken." >&2
+    return 1
+  fi
+  found=$(window_for "$name")
+  if [ -n "$found" ]; then
+    if [ "${newname%%:*}" != "${name%%:*}" ]; then
+      echo "'$name' is open in tmux session '${name%%:*}'. Close its window before moving it to another tmux session." >&2
+      return 1
+    fi
+    tmux rename-window -t "${found%% *}" "$newname"
+  fi
+  entry=$(reg_get "$name")
+  reg_del "$name"
+  reg_put "$newname" "$(printf '%s' "$entry" | cut -f1)" "$(printf '%s' "$entry" | cut -f2)" "$(printf '%s' "$entry" | cut -f3)"
+  echo "Renamed '$name' to '$newname'${found:+ (its tmux window too)}."
+}
+
+# Re-file a session under a project folder that was renamed or moved.
+cmd_move() {
+  [ $# -ge 2 ] || { echo "Usage: tclaude move <name> <new-folder>" >&2; return 1; }
+  local name sid cmd transcript src dst newdir
+  name=$(resolve_name "$1") || return 1
+  [ -d "$2" ] || { echo "Folder not found: $2" >&2; return 1; }
+  newdir=$(cd "$2" && pwd)
+  sid=$(reg_get "$name" | cut -f1)
+  cmd=$(reg_get "$name" | cut -f2)
+  transcript=$(transcript_for "$sid")
+
+  if [ -n "$transcript" ]; then
+    src=$(dirname "$transcript")
+    dst="$(dirname "$src")/$(encode_dir "$newdir")"
+    if [ "$src" != "$dst" ]; then
+      if [ -n "$(window_for "$name")" ] && ! is_shell "$(window_for "$name" | cut -d' ' -f2)"; then
+        echo "'$name' is running. Quit Claude in it first, then run this again." >&2
+        return 1
+      fi
+      mkdir -p "$dst"
+      if [ -e "$dst/$sid.jsonl" ]; then
+        echo "A copy of this session is already filed under $dst; not overwriting it." >&2
+        return 1
+      fi
+      mv "$transcript" "$dst/"
+      [ -d "$src/$sid" ] && mv "$src/$sid" "$dst/"
+      echo "Moved the session's history: $src -> $dst"
+      # Bring the old folder's Claude project memory along, unless the new folder already has some.
+      if [ -d "$src/memory" ] && [ -n "$(ls -A "$src/memory")" ] \
+         && { [ ! -d "$dst/memory" ] || [ -z "$(ls -A "$dst/memory")" ]; }; then
+        mkdir -p "$dst/memory"
+        cp -Rp "$src/memory/." "$dst/memory/"
+        echo "Copied the project memory to the new folder (the old copy is kept)."
+      fi
+      local left
+      left=$( (ls "$src"/*.jsonl 2>/dev/null || true) | wc -l | tr -d ' ')
+      [ "$left" = 0 ] || echo "Note: $left other session(s) are still filed under the old folder."
+    fi
+  fi
+  reg_put "$name" "$sid" "$cmd" "$newdir"
+  echo "'$name' now opens in $newdir"
+}
+
+case "${1:-}" in
+  list|ls)        shift; cmd_list ;;
+  start)          shift; cmd_start "$@" ;;
+  restore)        shift; cmd_restore "$@" ;;
+  forget|rm)      shift; cmd_forget "$@" ;;
+  move|mv)        shift; cmd_move "$@" ;;
+  rename)         shift; cmd_rename "$@" ;;
+  stop|kill)      shift; cmd_stop "$@" ;;
+  ""|-h|--help|help) echo "$USAGE" ;;
+  *)
+    if [ $# -lt 2 ]; then echo "$USAGE" >&2; exit 1; fi
+    open_session "$@"
+    ;;
+esac
